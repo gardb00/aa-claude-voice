@@ -2,8 +2,11 @@ name: Build APK
 
 on:
   push:
-  pull_request:
+    branches: ["**"]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -19,38 +22,80 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      # GitHub's runners ship the Android SDK with its licenses accepted, so the
-      # Android Gradle plugin downloads platform 37.2 itself if it is missing.
       - name: Point Gradle at the Android SDK
         run: echo "sdk.dir=$ANDROID_HOME" > local.properties
 
-      # Optional fixed signing key, so each new build installs over the last one.
-      # Set the repository secrets CLAUDE_VOICE_KEYSTORE_BASE64, CLAUDE_VOICE_STORE_PASSWORD,
-      # CLAUDE_VOICE_KEY_ALIAS and CLAUDE_VOICE_KEY_PASSWORD. Without them the
-      # release build is signed with the runner's throwaway debug key.
-      - name: Restore signing key
+      # Signing key that stays the same between builds, so each new APK installs
+      # over the last one. Repository secrets win if they are ever set
+      # (CLAUDE_VOICE_KEYSTORE_BASE64, CLAUDE_VOICE_STORE_PASSWORD,
+      # CLAUDE_VOICE_KEY_ALIAS, CLAUDE_VOICE_KEY_PASSWORD). Otherwise a key is
+      # generated once and kept in the Actions cache.
+      - name: Restore cached signing key
+        id: keycache
+        uses: actions/cache@v4
+        with:
+          path: ~/.claude-voice-key
+          key: claude-voice-signing-key-v1
+
+      - name: Prepare signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.CLAUDE_VOICE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.CLAUDE_VOICE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.CLAUDE_VOICE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.CLAUDE_VOICE_KEY_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-            echo "CLAUDE_VOICE_STORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-          else
-            echo "::warning::No signing key secret set; the APK is signed with a throwaway debug key."
+            {
+              echo "CLAUDE_VOICE_STORE_FILE=$RUNNER_TEMP/release.jks"
+              echo "CLAUDE_VOICE_STORE_PASSWORD=$STORE_PASSWORD"
+              echo "CLAUDE_VOICE_KEY_ALIAS=$KEY_ALIAS"
+              echo "CLAUDE_VOICE_KEY_PASSWORD=$KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            exit 0
           fi
+          dir="$HOME/.claude-voice-key"
+          if [ ! -f "$dir/release.jks" ]; then
+            mkdir -p "$dir"
+            openssl rand -hex 24 > "$dir/password"
+            keytool -genkeypair -v -keystore "$dir/release.jks" -alias claudevoice \
+              -keyalg RSA -keysize 4096 -validity 10000 \
+              -storepass "$(cat "$dir/password")" -keypass "$(cat "$dir/password")" \
+              -dname "CN=Claude Voice"
+          fi
+          echo "::add-mask::$(cat "$dir/password")"
+          {
+            echo "CLAUDE_VOICE_STORE_FILE=$dir/release.jks"
+            echo "CLAUDE_VOICE_STORE_PASSWORD=$(cat "$dir/password")"
+            echo "CLAUDE_VOICE_KEY_ALIAS=claudevoice"
+            echo "CLAUDE_VOICE_KEY_PASSWORD=$(cat "$dir/password")"
+          } >> "$GITHUB_ENV"
 
       - name: Unit tests
         run: ./gradlew --no-daemon testDebugUnitTest
 
       - name: Build release APK
-        env:
-          CLAUDE_VOICE_STORE_PASSWORD: ${{ secrets.CLAUDE_VOICE_STORE_PASSWORD }}
-          CLAUDE_VOICE_KEY_ALIAS: ${{ secrets.CLAUDE_VOICE_KEY_ALIAS }}
-          CLAUDE_VOICE_KEY_PASSWORD: ${{ secrets.CLAUDE_VOICE_KEY_PASSWORD }}
         run: ./gradlew --no-daemon assembleRelease
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/release/*.apk claude-voice.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: claude-voice-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: claude-voice.apk
           if-no-files-found: error
+
+      # One fixed download link per branch that always holds the newest build:
+      # https://github.com/<owner>/<repo>/releases/download/latest-<branch>/claude-voice.apk
+      - name: Publish to the latest release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="latest-$(echo "$GITHUB_REF_NAME" | tr '/' '-')"
+          gh release delete "$tag" --cleanup-tag --yes 2>/dev/null || true
+          gh release create "$tag" claude-voice.apk \
+            --target "$GITHUB_SHA" --prerelease \
+            --title "Claude Voice ($GITHUB_REF_NAME, latest build)" \
+            --notes "Newest build of the $GITHUB_REF_NAME branch, commit ${GITHUB_SHA::7}. Download claude-voice.apk on your phone and install it."
