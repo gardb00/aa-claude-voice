@@ -10,8 +10,8 @@ import android.os.Looper
 import android.util.Log
 
 /**
- * Invisible hand-off screen on the phone. Started (from the background) by the car entries, or by a
- * "play Claude Voice" voice search, it:
+ * Invisible hand-off screen on the phone. Started (from the background) by the car entries only; it is
+ * not exported, so other apps can't start it. It:
  * 1. turns the screen on and shows over the lock screen (manifest: showWhenLocked, turnScreenOn);
  * 2. if the lock screen can be dismissed without a PIN (swipe, or kept unlocked by a trusted device
  *    such as the car), dismisses it; it never pops up the PIN pad;
@@ -79,11 +79,10 @@ class WakeActivity : Activity() {
             intent.getStringArrayExtra(EXTRA_METHODS).orEmpty()
                 .mapNotNull { name -> WakeMethod.entries.firstOrNull { it.name == name } }
         } else {
-            epoch = ClaudeAssistant.epoch
-            // Launched through the exported voice-search alias: never trust a caller's method list.
+            // Not started by Claude Voice itself (there is no exported entry point any more): refuse.
             // A rejected launch must not touch the shared status (it would hide the real result).
-            if (!ClaudeAssistant.claimWake()) return finishQuietly()
-            ClaudeAssistant.prepare(this)?.plan ?: return finishQuietly()
+            epoch = ClaudeAssistant.epoch
+            return finishQuietly()
         }
         // Check in, so the caller knows Android let this screen start.
         checkIn = WakeReporter.report(WakeState.WAKING)

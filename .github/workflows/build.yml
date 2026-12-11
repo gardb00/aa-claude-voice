@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -14,6 +14,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-java@v4
         with:
@@ -86,12 +88,23 @@ jobs:
           path: claude-voice.apk
           if-no-files-found: error
 
+  # Only this job can write to the repository, and it runs no build code.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: claude-voice-apk
+
       # One fixed download link per branch that always holds the newest build:
       # https://github.com/<owner>/<repo>/releases/download/latest-<branch>/claude-voice.apk
       - name: Publish to the latest release
-        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           tag="latest-$(echo "$GITHUB_REF_NAME" | tr '/' '-')"
           gh release delete "$tag" --cleanup-tag --yes 2>/dev/null || true
